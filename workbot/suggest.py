@@ -37,6 +37,9 @@ CODEX_TIMEOUT = int(os.environ.get("WORKBOT_SUGGEST_TIMEOUT", "90"))
 # How many tasks one suggestion (first pick or follow-up) offers. Always this
 # many when the pool has them: role fits first, then a top-up (see _top_up).
 PICK_COUNT = max(1, int(os.environ.get("WORKBOT_SUGGEST_COUNT", "10")))
+# The Home tab's "Suggest tasks" button DMs a longer list: every role fit up to
+# DM_MAX, topped up to at least PICK_COUNT when few fit (so 10-15 by default).
+DM_MAX = max(PICK_COUNT, int(os.environ.get("WORKBOT_SUGGEST_DM_MAX", "15")))
 # How much of the thread we feed back to Codex on a follow-up (last N messages,
 # trimmed to a char budget) - keeps each conversational reply bounded in tokens.
 # Replies themselves are uncapped: the terse "idk, have a task" style naturally
@@ -49,7 +52,8 @@ FOLLOWUP_CONTEXT_CHARS = int(os.environ.get("WORKBOT_SUGGEST_CONTEXT_CHARS", "20
 # drained their projects' pool and pushed picks into unrelated projects (a
 # Hetzner Infra ticket offered to a Backend user). Priorities in ALWAYS_PRIORITIES
 # are always offered when shortlisted, so an urgent ticket keeps surfacing.
-SHORTLIST = PICK_COUNT * 2
+# At least DM_MAX, so the DM list can be filled from role fits alone.
+SHORTLIST = max(PICK_COUNT * 2, DM_MAX)
 ALWAYS_PRIORITIES = {p.strip() for p in os.environ.get("WORKBOT_SUGGEST_ALWAYS", "Highest,High").split(",") if p.strip()}
 
 # Codex writes session rollouts (which carry the rate-limit snapshot behind
@@ -270,17 +274,17 @@ def _codex_pick(candidates, role, projects):
     return re.findall(r"[A-Z][A-Z0-9]+-\d+", _codex_run(prompt, _listing(candidates)))[:SHORTLIST]
 
 
-def _sample(shortlist):
-    """PICK_COUNT tasks from the shortlist: every ALWAYS_PRIORITIES task, then a
+def _sample(shortlist, count=PICK_COUNT):
+    """`count` tasks from the shortlist: every ALWAYS_PRIORITIES task, then a
     random draw from the rest, shown in shortlist order (best fit first)."""
-    must = [c for c in shortlist if c.get("priority") in ALWAYS_PRIORITIES][:PICK_COUNT]
+    must = [c for c in shortlist if c.get("priority") in ALWAYS_PRIORITIES][:count]
     rest = [c for c in shortlist if c not in must]
-    chosen = must + random.sample(rest, min(len(rest), PICK_COUNT - len(must)))
+    chosen = must + random.sample(rest, min(len(rest), count - len(must)))
     return [c for c in shortlist if c in chosen]
 
 
-def _top_up(picks, pool):
-    """Fill `picks` up to PICK_COUNT from `pool`, in pool order. The pool lists
+def _top_up(picks, pool, count=PICK_COUNT):
+    """Fill `picks` up to `count` from `pool`, in pool order. The pool lists
     the user's own projects first, each part priority-ordered, so a short role
     shortlist is padded with their projects' tasks before anything unrelated.
     Padding is done here, not by the model: asked for a fixed count, the model
@@ -288,7 +292,7 @@ def _top_up(picks, pool):
     out = list(picks)
     have = {c["key"] for c in out}
     for c in pool:
-        if len(out) >= PICK_COUNT:
+        if len(out) >= count:
             break
         if c["key"] not in have:
             out.append(c)
@@ -348,21 +352,22 @@ def _codex_followup(candidates, role, projects, convo, exclude):
     return reply, keys
 
 
-def _pick(user, candidates):
-    """Initial pick: up to PICK_COUNT candidate dicts - a random draw from Codex's
-    role shortlist (+ project preference) when possible, else the top ones by
-    priority."""
+def _pick(user, candidates, count=PICK_COUNT, minimum=None):
+    """Initial pick: a random draw of up to `count` from Codex's role shortlist
+    (+ project preference), topped up from the pool to `minimum` (default
+    `count`) when few fit; else the top `minimum` by priority."""
+    minimum = count if minimum is None else minimum
     by_key = {c["key"]: c for c in candidates}
     role = (user.get("role") or "").replace(",", "/")  # multi-role -> "Backend/DevOps"
     projects = sorted({k for k in (user.get("jira_projects") or "").split(",") if k.strip()})
-    if ENABLED and role and len(candidates) > PICK_COUNT:
+    if ENABLED and role and len(candidates) > minimum:
         keys = _codex_pick(candidates, role, projects)
         # dict.fromkeys drops any key the model repeated, keeping order.
         shortlist = [by_key[k] for k in dict.fromkeys(keys) if k in by_key]
         if shortlist:
-            return _top_up(_sample(shortlist), candidates)
+            return _top_up(_sample(shortlist, count), candidates, minimum)
     # Fallback: candidates are already priority-ordered.
-    return candidates[:PICK_COUNT]
+    return candidates[:minimum]
 
 
 def _escape(text):
@@ -423,6 +428,49 @@ def spawn(client, user_id, channel, thread_ts):
     if not enabled():
         return
     threading.Thread(target=_reply, args=(client, user_id, channel, thread_ts), daemon=True).start()
+
+
+# Users with a "Suggest tasks" DM still being built, so a double click does
+# not start a second Codex run.
+_dm_inflight = set()
+_dm_lock = threading.Lock()
+
+
+def _dm_reply(client, user_id):
+    """Build the 'Suggest tasks' list and DM it to the user who asked. Always
+    answers (a 'none found' note if the pool is empty or the post fails to
+    build), since the user is waiting on a button they just clicked."""
+    try:
+        user = db.get_user(user_id)
+        if not user:
+            return
+        lang = user.get("lang")
+        candidates = _candidates_for(user)
+        picks = _pick(user, candidates, DM_MAX, PICK_COUNT) if candidates else []
+        if picks:
+            text = messages.suggest_header(lang) + "\n" + _pick_lines(picks)
+        else:
+            text = messages.suggest_none(lang)
+        channel = client.conversations_open(users=user_id)["channel"]["id"]
+        client.chat_postMessage(channel=channel, text=text,
+                                unfurl_links=False, unfurl_media=False)
+    except Exception:
+        logger.exception("Could not DM suggestions to %s", user_id)
+    finally:
+        with _dm_lock:
+            _dm_inflight.discard(user_id)
+
+
+def spawn_dm(client, user_id):
+    """Home tab 'Suggest tasks': DM the clicker a list in the background (Codex
+    takes a few seconds). Ignored while a previous request is still running."""
+    if not enabled():
+        return
+    with _dm_lock:
+        if user_id in _dm_inflight:
+            return
+        _dm_inflight.add(user_id)
+    threading.Thread(target=_dm_reply, args=(client, user_id), daemon=True).start()
 
 
 def _thread_transcript(client, channel, thread_ts):

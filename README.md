@@ -24,7 +24,9 @@ it needs no public URL.
 - A **No** posts to the channel immediately, one message per person, and can
   optionally mention a user group (for example your project managers).
 - An App Home tab shows your status, the next check-in time, and buttons to
-  enable/disable, open settings, pause for the day, or check in now.
+  enable/disable, open settings, pause for the day, or check in now. With
+  task suggestions on, a *Suggest tasks* button DMs you 10-15 tasks that fit
+  your role.
 
 ### Jira features (optional)
 
@@ -147,6 +149,7 @@ full list and descriptions. The main ones:
 | `JIRA_BASE_URL` / `JIRA_EMAIL` / `JIRA_TOKEN` | Jira Cloud site and API token |
 | `WORKBOT_SUGGEST_ENABLED` | Suggest Jira tasks on a No (default off) |
 | `WORKBOT_SUGGEST_COUNT` | How many tasks each suggestion offers, padded from the user's projects when few fit the role (default 10) |
+| `WORKBOT_SUGGEST_DM_MAX` | Most tasks the Home tab's *Suggest tasks* button DMs; it lists every role fit up to this, never fewer than `WORKBOT_SUGGEST_COUNT` (default 15) |
 | `WORKBOT_SUGGEST_ALWAYS` | Priorities always offered when they fit, the rest are a random draw (default Highest,High) |
 | `WORKBOT_CANDIDATE_STATUSES` / `_EXCLUDE_STATUSES` | Which statuses are eligible |
 | `WORKBOT_EXCLUDE_PROJECTS` | Jira project keys never suggested or offered in Settings |

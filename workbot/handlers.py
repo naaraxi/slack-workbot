@@ -65,7 +65,7 @@ def _home_status(client, user):
     st = {"away": False, "paused_until": None, "snooze_until": None, "next_ts": None,
           "in_hours": False, "active_users": db.active_count(),
           "stats": db.event_counts(user["user_id"]),
-          "codex": suggest.usage_summary()}
+          "codex": suggest.usage_summary(), "suggest": suggest.enabled()}
     if not user.get("enabled") or not user.get("configured"):
         return st
     st["in_hours"] = scheduler.within_hours(user)
@@ -321,6 +321,15 @@ def register(app):
         user_id = body["user"]["id"]
         _trigger_checkin_now(client, user_id)
         _publish_home(client, user_id)
+
+    @app.action("wb_suggest")
+    def on_suggest(ack, body, client):
+        ack()
+        user_id = body["user"]["id"]
+        user = db.get_user(user_id)
+        # The button shows only to enabled users, but the tab can be stale.
+        if user and user["enabled"]:
+            suggest.spawn_dm(client, user_id)
 
     @app.action("wb_pause_today")
     def on_pause_today(ack, body, client):

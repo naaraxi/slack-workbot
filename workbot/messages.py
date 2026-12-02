@@ -91,6 +91,7 @@ DEFAULTS = {
     # Home tab + manual trigger / contextual buttons
     "btn_checkin_now": "Check me in now",
     "btn_free_now": "I'm free now",
+    "btn_suggest": "Suggest tasks",
     "btn_pause_today": "Pause for today",
     "free_now_ack": "On it - checking in now.",
     "home_blurb": (
@@ -126,6 +127,8 @@ DEFAULTS = {
     "report_prefix": "{mention} ✋ ",
     # Header for the threaded task-suggestion reply.
     "suggest_header": "Suggested tasks:",
+    # DM answer to the Home tab's "Suggest tasks" button when nothing is found.
+    "suggest_none": "I couldn't find any tasks to suggest right now.",
     # Posted in the report thread when the user later gets assigned a task.
     "assigned_notice": ":white_check_mark: <@{user}> was assigned <{url}|{key}> — {summary} (now *{status}*)",
     "assigned_by": " · by {by}",
@@ -337,6 +340,10 @@ def join_message(lang=None):
 
 def suggest_header(lang=None):
     return t("suggest_header", lang)
+
+
+def suggest_none(lang=None):
+    return t("suggest_none", lang)
 
 
 def assigned_text(user_id, items, lang=None):
@@ -574,6 +581,9 @@ def home_view(user, st=None):
         _btn(t("btn_settings", lang), "wb_settings"),
         _btn(t("btn_checkin_now", lang), "wb_checkin_now", "primary"),
     ]
+    # Only when task suggestions are switched on (Jira + Codex configured).
+    if st.get("suggest"):
+        elements.append(_btn(t("btn_suggest", lang), "wb_suggest"))
     active = st.get("in_hours") and not st.get("away") and not st.get("paused_until") and not st.get("snooze_until")
     if active:
         elements.append(_btn(t("btn_pause_today", lang), "wb_pause_today"))
