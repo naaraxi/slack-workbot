@@ -155,6 +155,7 @@ full list and descriptions. The main ones:
 | `WORKBOT_SUGGEST_COUNT` | How many tasks each suggestion offers, padded from the user's projects when few fit the role (default 10) |
 | `WORKBOT_SUGGEST_DM_MAX` | Most tasks the Home tab's *Suggest tasks* button DMs; it lists every role fit up to this, never fewer than `WORKBOT_SUGGEST_COUNT` (default 10) |
 | `WORKBOT_SUGGEST_BRIEFS` | Add the "what it is / where it stands" note to each DM'd task (default on) |
+| `WORKBOT_CODEX_LEAN` | Run Codex without its coding-agent prompt and tools, which WorkBot never uses; cuts each call from ~15k to ~6k input tokens (default on, 0 for Codex's full default setup) |
 | `WORKBOT_SUGGEST_BRIEF_TIMEOUT` | Timeout in seconds for writing those notes, one model call for all tasks (default 180) |
 | `WORKBOT_SUGGEST_ALWAYS` | Priorities always offered when they fit, the rest are a random draw (default Highest,High) |
 | `WORKBOT_CANDIDATE_STATUSES` / `_EXCLUDE_STATUSES` | Which statuses are eligible |

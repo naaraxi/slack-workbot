@@ -185,6 +185,31 @@ def _record_usage(stdout, meter):
         db.add_codex_tokens(_call_tokens(stdout), resets_at)
 
 
+# Codex is used here as a plain text model: every prompt is text in, text out,
+# and says not to use tools. Its default coding-agent setup adds ~14k tokens of
+# system prompt, tool definitions and instruction blocks to every call; these
+# switches drop what WorkBot never uses and cut a call to ~4.7k input tokens.
+# Without the shell tool, text inside a Jira ticket also cannot get it to run
+# commands. Checked against codex-cli 0.162.1: after a CLI upgrade, run one call
+# with `--strict-config` added to these args, since a renamed key fails there.
+CODEX_INSTRUCTIONS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "codex_instructions.md")
+CODEX_LEAN = os.environ.get("WORKBOT_CODEX_LEAN", "1") not in ("0", "", "false", "no")
+CODEX_LEAN_ARGS = [
+    # Replace the coding-agent system prompt (~5k tokens) with a two-line one.
+    "-c", f'model_instructions_file="{CODEX_INSTRUCTIONS}"',
+    # Tools and their instructions: shell, images, browser, apps, plugins,
+    # skills search, agents, goals, hooks, web search.
+    *[a for f in ("shell_tool", "unified_exec", "view_image", "image_generation", "browser_use",
+                  "computer_use", "apps", "plugins", "skill_search", "tool_suggest", "multi_agent",
+                  "goals", "sleep_tool", "hooks") for a in ("--disable", f)],
+    "-c", 'web_search="disabled"',
+    # Instruction blocks about sandbox, working dir and plan mode.
+    "-c", "include_permissions_instructions=false",
+    "-c", "include_environment_context=false",
+    "-c", "include_collaboration_mode_instructions=false",
+]
+
+
 def _codex_run(prompt, listing, meter=True, timeout=None):
     """Run one Codex turn with the candidate list on stdin; return its answer text
     (or '' on any failure). OPENAI_API_KEY is stripped from the child env so Codex
@@ -197,7 +222,8 @@ def _codex_run(prompt, listing, meter=True, timeout=None):
         with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
             out_path = f.name
         proc = subprocess.run(
-            ["codex", "exec", "--skip-git-repo-check", "--json", "-o", out_path, prompt],
+            ["codex", "exec", "--skip-git-repo-check", "--json", "-o", out_path,
+             *(CODEX_LEAN_ARGS if CODEX_LEAN else []), prompt],
             input=listing, cwd="/tmp", env=env, text=True,
             capture_output=True, timeout=timeout or CODEX_TIMEOUT,
         )
