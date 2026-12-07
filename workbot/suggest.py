@@ -24,7 +24,7 @@ import subprocess
 import tempfile
 import threading
 
-from . import db, jira, messages
+from . import briefs, db, jira, messages
 
 logger = logging.getLogger("workbot")
 
@@ -38,8 +38,9 @@ CODEX_TIMEOUT = int(os.environ.get("WORKBOT_SUGGEST_TIMEOUT", "90"))
 # many when the pool has them: role fits first, then a top-up (see _top_up).
 PICK_COUNT = max(1, int(os.environ.get("WORKBOT_SUGGEST_COUNT", "10")))
 # The Home tab's "Suggest tasks" button DMs a longer list: every role fit up to
-# DM_MAX, topped up to at least PICK_COUNT when few fit (so 10-15 by default).
-DM_MAX = max(PICK_COUNT, int(os.environ.get("WORKBOT_SUGGEST_DM_MAX", "15")))
+# DM_MAX, topped up to at least PICK_COUNT when few fit. Each DM'd task carries
+# a brief now, so the default is 10 to keep the DM readable.
+DM_MAX = max(PICK_COUNT, int(os.environ.get("WORKBOT_SUGGEST_DM_MAX", "10")))
 # How much of the thread we feed back to Codex on a follow-up (last N messages,
 # trimmed to a char budget) - keeps each conversational reply bounded in tokens.
 # Replies themselves are uncapped: the terse "idk, have a task" style naturally
@@ -184,7 +185,7 @@ def _record_usage(stdout, meter):
         db.add_codex_tokens(_call_tokens(stdout), resets_at)
 
 
-def _codex_run(prompt, listing, meter=True):
+def _codex_run(prompt, listing, meter=True, timeout=None):
     """Run one Codex turn with the candidate list on stdin; return its answer text
     (or '' on any failure). OPENAI_API_KEY is stripped from the child env so Codex
     authenticates with the org subscription, not a personal API key. Every run
@@ -198,7 +199,7 @@ def _codex_run(prompt, listing, meter=True):
         proc = subprocess.run(
             ["codex", "exec", "--skip-git-repo-check", "--json", "-o", out_path, prompt],
             input=listing, cwd="/tmp", env=env, text=True,
-            capture_output=True, timeout=CODEX_TIMEOUT,
+            capture_output=True, timeout=timeout or CODEX_TIMEOUT,
         )
         try:
             _record_usage(proc.stdout, meter)
@@ -436,27 +437,69 @@ _dm_inflight = set()
 _dm_lock = threading.Lock()
 
 
+def _brief_blocks(picks, found, lang):
+    """The DM as Block Kit: a header, then per task a section (linked key, title
+    and what it is) and a small context line with where it stands. Model text
+    is escaped like titles, so it cannot ping anyone or break the markup."""
+    base = jira.BASE_URL
+    blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": messages.suggest_header(lang)}}]
+    for c in picks:
+        emoji = PRIORITY_EMOJI.get(c.get("priority"), "⚪")
+        title = _escape(" ".join((c.get("summary") or "").split()))
+        text = f"{emoji} <{base}/browse/{c['key']}|[{c['key']}]> - *{title}*"
+        b = found.get(c["key"])
+        if b and b["about"]:
+            text += "\n" + _escape(b["about"])
+        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": text[:3000]}})
+        if b and b["status"]:
+            status = messages.suggest_status(_escape(b["status"]), lang)
+            blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": status[:3000]}]})
+    return blocks
+
+
 def _dm_reply(client, user_id):
     """Build the 'Suggest tasks' list and DM it to the user who asked. Always
     answers (a 'none found' note if the pool is empty or the post fails to
-    build), since the user is waiting on a button they just clicked."""
+    build), since the user is waiting on a button they just clicked.
+
+    A 'looking...' note goes out first, because reading up on every task takes
+    a while; the list is then posted as a new message (so it notifies) and the
+    note is deleted. Tasks whose brief failed are listed without one."""
+    channel = note_ts = None
     try:
         user = db.get_user(user_id)
         if not user:
             return
         lang = user.get("lang")
+        channel = client.conversations_open(users=user_id)["channel"]["id"]
+        if briefs.ENABLED:
+            note_ts = client.chat_postMessage(channel=channel, text=messages.suggest_working(lang))["ts"]
         candidates = _candidates_for(user)
         picks = _pick(user, candidates, DM_MAX, PICK_COUNT) if candidates else []
-        if picks:
-            text = messages.suggest_header(lang) + "\n" + _pick_lines(picks)
+        if not picks:
+            client.chat_postMessage(channel=channel, text=messages.suggest_none(lang))
+            return
+        # The plain list doubles as the notification text and the fallback.
+        text = messages.suggest_header(lang) + "\n" + _pick_lines(picks)
+        found = {}
+        try:
+            found = briefs.build([c["key"] for c in picks], lang or messages.DEFAULT_LANG,
+                                 lambda prompt, stdin, timeout: _codex_run(prompt, stdin, timeout=timeout))
+        except Exception:
+            logger.exception("Could not build task briefs for %s", user_id)
+        if found:
+            client.chat_postMessage(channel=channel, text=text, blocks=_brief_blocks(picks, found, lang),
+                                    unfurl_links=False, unfurl_media=False)
         else:
-            text = messages.suggest_none(lang)
-        channel = client.conversations_open(users=user_id)["channel"]["id"]
-        client.chat_postMessage(channel=channel, text=text,
-                                unfurl_links=False, unfurl_media=False)
+            client.chat_postMessage(channel=channel, text=text, unfurl_links=False, unfurl_media=False)
     except Exception:
         logger.exception("Could not DM suggestions to %s", user_id)
     finally:
+        if note_ts:
+            try:
+                client.chat_delete(channel=channel, ts=note_ts)
+            except Exception:
+                logger.exception("Could not delete the 'looking' note for %s", user_id)
         with _dm_lock:
             _dm_inflight.discard(user_id)
 

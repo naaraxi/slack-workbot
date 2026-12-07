@@ -275,3 +275,144 @@ def assignments_since(account_id, after_iso):
     for c in out:
         c.pop("_created_dt", None)  # internal sort key
     return out
+
+
+# --- Task briefs: issue details + linked code, for the "Suggest tasks" DM ----
+#
+# These feed the per-task "what it is / where it stands" summary. The issue is
+# read through REST v2 because v2 returns the description and comments as plain
+# wiki text, while v3 returns them as nested ADF JSON that would need flattening.
+
+# Changelog fields that say something about progress. Everything else (Tempo
+# worklogs, attachments, rank, labels) is noise for a status summary.
+BRIEF_HISTORY_FIELDS = {"status", "assignee", "resolution", "Fix Version", "Sprint"}
+
+
+def issue_detail(key):
+    """One issue's description, comments, progress-related history and people,
+    as a plain dict, or None on failure. Comments and history are oldest first."""
+    try:
+        data = _get(
+            f"/rest/api/2/issue/{urllib.parse.quote(key)}"
+            "?fields=summary,status,description,comment,updated,created,reporter,issuetype"
+            "&expand=changelog"
+        )
+    except Exception:
+        logger.exception("Jira detail fetch failed for %s", key)
+        return None
+    f = data.get("fields") or {}
+    # accountId -> display name for everyone seen on the issue, so the
+    # [~accountid:...] mentions inside comment text can be turned into names.
+    people = {}
+
+    def _who(u):
+        u = u or {}
+        if u.get("accountId") and u.get("displayName"):
+            people[u["accountId"]] = u["displayName"]
+        return u.get("displayName") or "someone"
+
+    comments = [
+        {"author": _who(c.get("author")), "created": c.get("created", ""), "body": c.get("body") or ""}
+        for c in (f.get("comment") or {}).get("comments", [])
+    ]
+    history = []
+    for h in (data.get("changelog") or {}).get("histories", []):
+        who = _who(h.get("author"))
+        for item in h.get("items", []):
+            if item.get("field") in BRIEF_HISTORY_FIELDS:
+                history.append({"author": who, "created": h.get("created", ""), "field": item["field"],
+                                "from": item.get("fromString"), "to": item.get("toString")})
+    history.sort(key=lambda x: x["created"])
+    return {
+        "id": data.get("id"),
+        "key": data.get("key", key),
+        "summary": f.get("summary", ""),
+        "status": (f.get("status") or {}).get("name", ""),
+        "type": (f.get("issuetype") or {}).get("name", ""),
+        "created": f.get("created", ""),
+        "updated": f.get("updated", ""),
+        "reporter": _who(f.get("reporter")),
+        "description": f.get("description") or "",
+        "comments": comments,
+        "history": history,
+        "people": people,
+    }
+
+
+def dev_summary(issue_id):
+    """The issue's development panel summary (PRs, commits, branches, deploys),
+    from Jira's dev-status API, or None on failure. This is the API behind the
+    issue's Development panel; it is not in the public REST docs but answers
+    with the same Basic auth. A new commit or PR does NOT change the issue's
+    `updated` time, so this is also part of the brief cache key."""
+    try:
+        return (_get(f"/rest/dev-status/latest/issue/summary?issueId={urllib.parse.quote(str(issue_id))}")
+                .get("summary") or {})
+    except Exception:
+        logger.exception("Jira dev summary failed for issue %s", issue_id)
+        return None
+
+
+def dev_detail(issue_id, summary):
+    """Pull requests, branches and commits behind a dev summary, as plain dicts.
+    The detail call needs the code host's instance name, which is the key the
+    summary lists under byInstanceType (e.g. 'bitbucket', or
+    'oAuth-com.github.integration.production' for GitHub)."""
+    out = {"pull_requests": [], "branches": [], "commits": [], "deployments": []}
+    seen_prs, seen_branches = set(), set()
+    for data_type in ("pullrequest", "repository"):
+        part = (summary or {}).get(data_type) or {}
+        if not (part.get("overall") or {}).get("count"):
+            continue
+        for app in (part.get("byInstanceType") or {}):
+            try:
+                data = _get(
+                    f"/rest/dev-status/latest/issue/detail?issueId={urllib.parse.quote(str(issue_id))}"
+                    f"&applicationType={urllib.parse.quote(app)}&dataType={data_type}"
+                )
+            except Exception:
+                logger.exception("Jira dev detail failed for issue %s (%s/%s)", issue_id, app, data_type)
+                continue
+            for det in data.get("detail") or []:
+                # The pullrequest call also returns branches; the same PR can
+                # come back from more than one call, hence the seen sets.
+                for pr in det.get("pullRequests") or []:
+                    if pr.get("url") in seen_prs:
+                        continue
+                    seen_prs.add(pr.get("url"))
+                    out["pull_requests"].append({
+                        "name": pr.get("name", ""),
+                        "status": pr.get("status", ""),
+                        "updated": pr.get("lastUpdate", ""),
+                        "author": (pr.get("author") or {}).get("name", ""),
+                        "source": (pr.get("source") or {}).get("branch", ""),
+                        "target": (pr.get("destination") or {}).get("branch", ""),
+                        "reviewers": [
+                            {"name": r.get("name", ""), "approved": bool(r.get("approved"))}
+                            for r in pr.get("reviewers") or []
+                        ],
+                    })
+                for b in det.get("branches") or []:
+                    name = (b.get("repository") or {}).get("name", "") + ":" + b.get("name", "")
+                    if name in seen_branches:
+                        continue
+                    seen_branches.add(name)
+                    out["branches"].append({"name": b.get("name", ""),
+                                            "repo": (b.get("repository") or {}).get("name", "")})
+                for repo in det.get("repositories") or []:
+                    for c in repo.get("commits") or []:
+                        out["commits"].append({
+                            "repo": repo.get("name", ""),
+                            "id": c.get("displayId", ""),
+                            "when": c.get("authorTimestamp", ""),
+                            "author": (c.get("author") or {}).get("name", ""),
+                            "message": c.get("message", ""),
+                        })
+    # Deployments: the detail call refuses this data type for the code hosts,
+    # but the summary carries the latest environments, which is enough here.
+    deploy = ((summary or {}).get("deployment-environment") or {}).get("overall") or {}
+    for env in deploy.get("topEnvironments") or []:
+        out["deployments"].append({"environment": env.get("title", ""), "status": env.get("status", ""),
+                                   "when": env.get("lastUpdated", "")})
+    out["commits"].sort(key=lambda c: c["when"])
+    return out

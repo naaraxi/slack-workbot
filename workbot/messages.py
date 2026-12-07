@@ -129,6 +129,10 @@ DEFAULTS = {
     "suggest_header": "Suggested tasks:",
     # DM answer to the Home tab's "Suggest tasks" button when nothing is found.
     "suggest_none": "I couldn't find any tasks to suggest right now.",
+    # DM'd right after the Home tab's "Suggest tasks" click, deleted once the list is ready.
+    "suggest_working": "Looking through tasks and reading up on each one. This can take a minute.",
+    # Prefix for each task's "where it stands" line in that DM. Keep {status}.
+    "suggest_status": "*Status:* {status}",
     # Posted in the report thread when the user later gets assigned a task.
     "assigned_notice": ":white_check_mark: <@{user}> was assigned <{url}|{key}> — {summary} (now *{status}*)",
     "assigned_by": " · by {by}",
@@ -344,6 +348,14 @@ def suggest_header(lang=None):
 
 def suggest_none(lang=None):
     return t("suggest_none", lang)
+
+
+def suggest_working(lang=None):
+    return t("suggest_working", lang)
+
+
+def suggest_status(status, lang=None):
+    return t("suggest_status", lang).format(status=status)
 
 
 def assigned_text(user_id, items, lang=None):

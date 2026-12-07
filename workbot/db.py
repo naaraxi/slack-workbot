@@ -12,7 +12,7 @@ locking each other out.
 import os
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 DB_PATH = os.environ.get("WORKBOT_DB_PATH", "/data/workbot.db")
 
@@ -120,6 +120,23 @@ CREATE TABLE IF NOT EXISTS report_threads (
 );
 """
 
+# Cached "what it is / where it stands" briefs for the Suggest tasks DM. A row
+# is reused only while `fingerprint` still matches: the issue's `updated` time
+# plus its dev summary (PR/commit/branch/deploy counts and last-change times),
+# so any new comment, status change, commit, PR or deploy makes a fresh brief.
+# One row per issue and language, since the brief is written in the user's.
+TASK_BRIEFS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS task_briefs (
+    issue_key   TEXT NOT NULL,
+    lang        TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    about       TEXT NOT NULL,
+    status      TEXT NOT NULL,
+    updated_at  TEXT NOT NULL,
+    PRIMARY KEY (issue_key, lang)
+);
+"""
+
 
 def init_db():
     with _conn() as conn:
@@ -128,6 +145,7 @@ def init_db():
         conn.executescript(META_SCHEMA)
         conn.executescript(EVENTS_SCHEMA)
         conn.executescript(REPORT_THREADS_SCHEMA)
+        conn.executescript(TASK_BRIEFS_SCHEMA)
         existing = {row["name"] for row in conn.execute("PRAGMA table_info(users)")}
         for col, decl in _MIGRATIONS.items():
             if col not in existing:
@@ -154,6 +172,36 @@ def meta_set(key, value):
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             (key, value),
         )
+
+
+def get_task_briefs(keys, lang):
+    """Cached briefs for these issue keys in `lang`: key -> row dict."""
+    if not keys:
+        return {}
+    marks = ",".join("?" * len(keys))
+    with _conn() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM task_briefs WHERE lang = ? AND issue_key IN ({marks})",
+            [lang, *keys],
+        ).fetchall()
+    return {r["issue_key"]: dict(r) for r in rows}
+
+
+def save_task_briefs(briefs, lang, keep_days=14):
+    """Store fresh briefs (key -> {fingerprint, about, status}) and drop rows not
+    refreshed in `keep_days`, so tasks that left the pool don't pile up."""
+    now = utcnow_iso()
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=keep_days)).isoformat()
+    with _conn() as conn:
+        for key, b in briefs.items():
+            conn.execute(
+                "INSERT INTO task_briefs (issue_key, lang, fingerprint, about, status, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(issue_key, lang) DO UPDATE SET "
+                "fingerprint = excluded.fingerprint, about = excluded.about, "
+                "status = excluded.status, updated_at = excluded.updated_at",
+                (key, lang, b["fingerprint"], b["about"], b["status"], now),
+            )
+        conn.execute("DELETE FROM task_briefs WHERE updated_at < ?", (cutoff,))
 
 
 def add_codex_tokens(n, resets_at):
