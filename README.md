@@ -150,6 +150,7 @@ full list and descriptions. The main ones:
 | `WORKBOT_LANGS` / `WORKBOT_DEFAULT_LANG` | Languages offered, and the fallback |
 | `WORKBOT_REPORT_GROUP` | Optional user-group handle to ping on reports |
 | `WORKBOT_PRUNE_AFTER_HOURS` | Delete the bot's own DMs older than this (0 to disable) |
+| `WORKBOT_WATCHDOG_SECONDS` | Restart the bot when its Slack connection has not held for this long (default 300, 0 to disable) |
 | `JIRA_BASE_URL` / `JIRA_EMAIL` / `JIRA_TOKEN` | Jira Cloud site and API token |
 | `WORKBOT_SUGGEST_ENABLED` | Suggest Jira tasks on a No (default off) |
 | `WORKBOT_SUGGEST_COUNT` | How many tasks each suggestion offers, padded from the user's projects when few fit the role (default 10) |

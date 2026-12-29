@@ -11,7 +11,7 @@ import os
 from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler
 
-from . import db, handlers, messages, scheduler
+from . import db, handlers, messages, scheduler, watchdog
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("workbot")
@@ -33,6 +33,8 @@ def main():
     report_mention = scheduler.resolve_report_mention(app.client, REPORT_GROUP)
     scheduler.start(app.client, REPORT_CHANNEL, report_mention=report_mention)
     handler = SocketModeHandler(app, os.environ["SLACK_APP_TOKEN"])
+    # Before start(), which blocks for good.
+    watchdog.start(handler.client)
     logger.info("Starting WorkBot (Socket Mode)...")
     handler.start()
 
